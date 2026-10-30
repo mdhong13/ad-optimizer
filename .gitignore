@@ -27,3 +27,6 @@ assets/generated/**/*.webm
 
 # 로컬 임시 파일
 /python
+
+# 키 파일 폴더(10-30) — 정본은 D:/0_Dotcell/API Keys/
+9_secret json/
