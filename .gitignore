@@ -30,3 +30,4 @@ assets/generated/**/*.webm
 
 # 키 파일 폴더(10-30) — 정본은 D:/0_Dotcell/API Keys/
 9_secret json/
+data/naver_engine/
