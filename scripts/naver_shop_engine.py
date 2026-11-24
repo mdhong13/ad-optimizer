@@ -12,7 +12,7 @@ apply = 제외 키워드 고치기(그룹 타겟 RESTRICT_KEYWORD_TARGET 을 PUT
 전환은 «구매»만 센다(네이버 /stats 의 ccnt, convAmt 는 장바구니 담기까지 합친 값이라 쓰지 않는다 · 11-24 실측).
 열쇠 = D:/0_Dotcell/.env.global 의 NAVER_SEARCHAD_ACCESS_LICENSE / SECRET_KEY / CUSTOMER_ID. 값은 찍지 않는다.
 """
-import argparse, base64, collections, datetime, glob, hashlib, hmac, io, json, os, re, sys, time
+import argparse, base64, collections, datetime, glob, hashlib, hmac, io, json, os, re, subprocess, sys, time
 import urllib.error, urllib.parse, urllib.request
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -71,11 +71,13 @@ def pull(a):
         st, ads = call("/ncc/ads", {"nccAdgroupId": gid})
         # 쇼핑검색의 제외 키워드는 그룹의 타겟(RESTRICT_KEYWORD_TARGET)에 들어 있다. /restricted-keywords 는 다른 자리라 늘 0 이 나온다(11-24 실측).
         st2, tg = call("/ncc/targets", {"ownerId": gid})
-        rk = []
+        rk, mt = [], None
         for x in (tg if st2 == 200 and isinstance(tg, list) else []):
             if x.get("targetTp") == "RESTRICT_KEYWORD_TARGET" and isinstance(x.get("target"), list):
                 rk = [{"keyword": k.get("keyword"), "type": k.get("type"), "targetId": x.get("nccTargetId")} for k in x["target"]]
-        groups.append({"group": g, "ads": ads if st == 200 else [], "restricted": rk})
+            if x.get("targetTp") == "MEDIA_TARGET":
+                mt = {"targetId": x.get("nccTargetId"), "target": x.get("target")}
+        groups.append({"group": g, "ads": ads if st == 200 else [], "restricted": rk, "media_target": mt})
         print(f"  그룹 «{g.get('name')}» 상품 {len(groups[-1]['ads'])} · 제외 키워드 {len(groups[-1]['restricted'])} · 기본 입찰 {g.get('bidAmt')}")
     json.dump({"at": time.strftime("%Y-%m-%d %H:%M"), "camp": camp, "groups": groups}, open(d + "/campaign.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     today, jobs = datetime.date.today(), []
@@ -244,7 +246,8 @@ def apply(a):
         print("바꿀 것이 없다"); return
     if not a.fire:
         print("미리보기만 했다. 네이버에는 아무것도 보내지 않았다. 넣으려면 같은 명령에 --fire"); return
-    open(d + "/apply_log.jsonl", "a", encoding="utf-8").write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "target": tgt["nccTargetId"], "before": now, "dropped": gone, "added": new}, ensure_ascii=False) + "\n")
+    open(d + "/apply_log.jsonl", "a", encoding="utf-8").write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "target": tgt["nccTargetId"], "before": now, "dropped": gone, "added": new,
+                                                                         "why": getattr(a, "why", None) or ""}, ensure_ascii=False) + "\n")
     uri = "/ncc/targets/" + tgt["nccTargetId"]
     st, r = call(uri, method="PUT", body={"nccTargetId": tgt["nccTargetId"], "ownerId": gid, "targetTp": "RESTRICT_KEYWORD_TARGET", "target": out})
     if st != 200:
@@ -255,11 +258,378 @@ def apply(a):
     got = {norm(k.get("keyword")) for k in back}
     miss = [k for k in new if norm(k) not in got]; still = [k for k in gone if norm(k) in got]
     print(("✅" if not miss and not still and len(back) == len(out) else "⛔") + f" 되읽기 {len(back)}개 · 안 들어간 말 {miss} · 안 빠진 말 {still} · 되돌릴 자료 = {d}/apply_log.jsonl")
+    if a.cmd == "apply":
+        journal(a)
+
+
+def rows(d, gids):
+    det, conv = [], []
+    for f in sorted(glob.glob(d + "/reports/SHOPPINGKEYWORD_DETAIL_*.tsv")):
+        for line in open(f, encoding="utf-8"):
+            c = line.rstrip("\n").split("\t")
+            if len(c) >= 14 and c[3] in gids:
+                det.append({"day": c[0], "kw": c[4], "ad": c[5], "media": c[9], "dev": c[10], "imp": int(c[11]), "clk": int(c[12]), "cost": float(c[13]),
+                            "rank": float(c[14]) if len(c) > 14 and c[14].replace(".", "").isdigit() else 0})
+    for f in sorted(glob.glob(d + "/reports/SHOPPINGKEYWORD_CONVERSION_DETAIL_*.tsv")):
+        for line in open(f, encoding="utf-8"):
+            c = line.rstrip("\n").split("\t")
+            if len(c) >= 15 and c[3] in gids:
+                conv.append({"day": c[0], "kw": c[4], "ad": c[5], "media": c[9], "dev": c[10], "buy": c[12] == "purchase", "n": int(c[13]), "amt": float(c[14])})
+    return det, conv
+
+
+def fold(det, conv, key, keep=lambda r: True):
+    t = collections.defaultdict(collections.Counter)
+    for r in det:
+        if keep(r):
+            x = t[key(r)]; x["imp"] += r["imp"]; x["clk"] += r["clk"]; x["cost"] += r["cost"]; x["rank"] += r["rank"]
+    for r in conv:
+        if keep(r):
+            x = t[key(r)]
+            if r["buy"]:
+                x["buy"] += r["n"]; x["amt"] += r["amt"]
+            else:
+                x["cart"] += r["n"]
+    return t
+
+
+def ror(v):
+    return round(100 * v["amt"] / v["cost"]) if v["cost"] else 0
+
+
+def line(v):
+    return f"비용 {round(v['cost']):>9,} · 클릭 {v['clk']:>5,} · 구매 {v['buy']:>2}건 {round(v['amt']):>10,} = {ror(v):>5}%"
+
+
+def ymd(s):
+    return datetime.date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+
+
+def jdir(campaign):
+    """일지와 성적표 자리(git 안 · 사람이 읽는 기록). 받아 둔 보고서와 기계용 기록은 data/naver_engine/ (git 밖)."""
+    p = os.path.join(ROOT, "docs", "naver_ads", re.sub(r"[^\w가-힣]+", "_", campaign))
+    os.makedirs(p, exist_ok=True)
+    return p
+
+
+def score(campaign, brand_re, growth=1.01):
+    """날짜별 성적표를 받아 둔 보고서로 통째 다시 쓴다(성적.csv). 기준(baseline.json)은 처음 한 번만 적는다.
+    전체 = 광고 보고서 그대로. 일반 = 상호 낱말이 든 검색을 뺀 것(상호 검색은 광고 없이도 팔린다 · 노대표 11-24).
+    하루하루는 구매 한두 건에 출렁이므로 «지난 14일 합»으로 본다. 목표선 = 기준 × 1.01^(지난 날 수)."""
+    d, jd = home(campaign), jdir(campaign)
+    C = json.load(open(d + "/campaign.json", encoding="utf-8"))
+    det, conv = rows(d, {g["group"]["nccAdgroupId"] for g in C["groups"]})
+    br = re.compile(brand_re, re.I)
+    A, Gn = fold(det, conv, lambda r: r["day"]), fold(det, conv, lambda r: r["day"], lambda r: not br.search(r["kw"]))
+    days = sorted(set(A))
+    if not days:
+        return None
+    out, day = [], ymd(days[0])
+    end = max(ymd(days[-1]), datetime.date.today() - datetime.timedelta(days=1))
+    while day <= end:
+        k = day.strftime("%Y%m%d")
+        w = [(day - datetime.timedelta(days=i)).strftime("%Y%m%d") for i in range(14)]
+        s14, g14 = collections.Counter(), collections.Counter()
+        for x in w:
+            s14.update(A.get(x, {})); g14.update(Gn.get(x, {}))
+        a_, g_ = A.get(k, collections.Counter()), Gn.get(k, collections.Counter())
+        out.append({"day": k, "cost": round(a_["cost"]), "clk": a_["clk"], "buy": a_["buy"], "amt": round(a_["amt"]), "ror": ror(a_), "gen_cost": round(g_["cost"]), "gen_buy": g_["buy"], "gen_amt": round(g_["amt"]),
+                    "gen_ror": ror(g_), "cost14": round(s14["cost"]), "buy14": s14["buy"], "amt14": round(s14["amt"]), "ror14": ror(s14), "gen_cost14": round(g14["cost"]), "gen_amt14": round(g14["amt"]), "gen_ror14": ror(g14)})
+        day += datetime.timedelta(days=1)
+    bf = jd + "/baseline.json"
+    if not os.path.exists(bf):
+        last = [r for r in out if r["day"] < time.strftime("%Y%m%d")][-1]
+        tot, gtot = collections.Counter(), collections.Counter()
+        for v in A.values():
+            tot.update(v)
+        for v in Gn.values():
+            gtot.update(v)
+        json.dump({"made": time.strftime("%Y-%m-%d"), "through": last["day"], "ror14": last["ror14"], "gen_ror14": last["gen_ror14"], "cost14": last["cost14"], "amt14": last["amt14"],
+                   "gen_cost14": last["gen_cost14"], "gen_amt14": last["gen_amt14"], "window": f"{days[0]}~{days[-1]}", "window_ror": ror(tot), "window_gen_ror": ror(gtot),
+                   "note": "손대기 전 성적. ror = 광고비 대비 구매 매출(%). gen = 상호 검색을 뺀 일반 검색. 14 = 그날까지 14일 합."}, open(bf, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    base = json.load(open(bf, encoding="utf-8"))
+    for r in out:
+        n = (ymd(r["day"]) - ymd(base["through"])).days
+        r["goal14"] = round(base["ror14"] * growth ** n) if n >= 0 else ""
+        r["gen_goal14"] = round(base["gen_ror14"] * growth ** n) if n >= 0 else ""
+    cols = list(out[0].keys())
+    open(jd + "/성적.csv", "w", encoding="utf-8-sig").write(",".join(cols) + "\n" + "".join(",".join(str(r[c]) for c in cols) + "\n" for r in out))
+    return base, out
+
+
+def journal(a, day=None):
+    """그날 일지 한 절을 기록(apply_log, nightly_log)과 성적표로 다시 쓴다. 몇 번 불러도 같은 절이 나온다."""
+    d, jd = home(a.campaign), jdir(a.campaign)
+    day = day or time.strftime("%Y%m%d")
+    iso = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    sc = score(a.campaign, a.brand)
+    L = [f"## {iso}"]
+    if sc:
+        base, out = sc
+        r = [x for x in out if x["day"] < day][-1]
+        L.append(f"- 성적({r['day'][4:6]}-{r['day'][6:]}까지 14일): 광고비 {r['cost14']:,} → 구매 {r['buy14']}건 {r['amt14']:,}원 = **{r['ror14']}%** · 상호 검색을 뺀 일반 = **{r['gen_ror14']}%**")
+        L.append(f"- 목표선(기준 {base['ror14']}% / 일반 {base['gen_ror14']}%에서 하루 1%씩): 전체 {r['goal14']}% → 지금 {r['ror14']}%({r['ror14'] - r['goal14']:+}) · 일반 {r['gen_goal14']}% → 지금 {r['gen_ror14']}%({r['gen_ror14'] - r['gen_goal14']:+})")
+    ch = []
+    for h in (json.loads(x) for x in open(d + "/apply_log.jsonl", encoding="utf-8") if x.strip()) if os.path.exists(d + "/apply_log.jsonl") else []:
+        if h["at"][:10] == iso:
+            if h.get("added"):
+                ch.append(f"{h['at'][11:16]} 제외 키워드 {len(h['added'])}개 넣음(일치): {', '.join(h['added'])}" + (f" · 까닭: {h['why']}" if h.get("why") else ""))
+            if h.get("dropped"):
+                ch.append(f"{h['at'][11:16]} 제외 키워드 {len(h['dropped'])}개 뺌: {', '.join(h['dropped'])}" + (f" · 까닭: {h['why']}" if h.get("why") else ""))
+    checks = []
+    for h in (json.loads(x) for x in open(d + "/nightly_log.jsonl", encoding="utf-8") if x.strip()) if os.path.exists(d + "/nightly_log.jsonl") else []:
+        if h.get("day") != day:
+            continue
+        if h["kind"] == "bid":
+            ch.append(f"입찰가 {h['name'][:26]} {h['before']} → {h['after']} · 까닭: {h.get('why', '')} · 그때 성적: {' '.join(h['basis'].split())}")
+        elif h["kind"] == "pc":
+            ch.append(f"PC 비중 {h['before']}% → {h['after']}% · 까닭: {h.get('why', '')} · 그때 PC 성적: {' '.join(h['basis'].split())}")
+        elif h["kind"] == "media":
+            ch.append(f"매체 뺌: {h['name']} · 까닭: {h.get('why', '')} · 그때 성적: {' '.join(h['basis'].split())}")
+        elif h["kind"] == "run":
+            checks = h.get("checks") or checks
+    L.append(f"- 바꾼 것 {len(ch)}가지" if ch else "- 바꾼 것 없음(기준에 걸린 것이 없다)")
+    L += ["  - " + c for c in ch]
+    if checks:
+        L.append("- 지난 변경의 앞뒤")
+        L += ["  - " + " ".join(c.lstrip("- ").split()) for c in checks]
+    jf = jd + "/일지.md"
+    head = f"# 네이버 광고 일지 — {a.campaign}\n\n광고 설정을 바꾼 날마다, 그리고 밤 점검이 돈 날마다 한 절씩 쌓인다(새 날이 위). 숫자 = 광고비 대비 구매 매출. 날짜별 표 = 성적.csv, 기준 = baseline.json.\n"
+    old = open(jf, encoding="utf-8").read() if os.path.exists(jf) else head
+    parts = old.split("\n## ")
+    secs = [s for s in parts[1:] if not s.startswith(iso)]
+    open(jf, "w", encoding="utf-8").write(parts[0].rstrip("\n") + "\n\n" + "\n".join(L) + "\n" + "".join("\n## " + s.rstrip("\n") + "\n" for s in secs))
+    print("📓", jf)
+
+
+def nightly(a):
+    """매일 밤 한 바퀴: ① 어제까지 받기 ② 결과 확인(날짜별, 지난 변경의 앞뒤) ③ 오늘 고칠 것(제외 키워드, 상품 입찰가, PC 비중) ④ --fire 면 넣고 되읽기 ⑤ 보고서.
+    규칙의 숫자는 전부 인자다(--target-low 등). 한 번 고친 상품과 PC 비중은 --cooldown 일 동안 다시 안 건드리고, 그 뒤 자료로만 다시 판단한다."""
+    d = home(a.campaign)
+    today = time.strftime("%Y%m%d")
+    logf = d + "/nightly_log.jsonl"
+    hist = [json.loads(x) for x in open(logf, encoding="utf-8") if x.strip()] if os.path.exists(logf) else []
+    if a.fire and not a.force and any(h.get("kind") == "run" and h.get("day") == today for h in hist):
+        print("오늘은 이미 돌았다(다시 돌리려면 --force)"); return
+    if not a.no_pull:
+        pull(a)
+    C = json.load(open(d + "/campaign.json", encoding="utf-8"))
+    gs = [x for x in C["groups"] if not a.group or x["group"].get("name") == a.group]
+    if len(gs) != 1:
+        sys.exit("⛔ 광고그룹이 하나로 안 좁혀짐 → --group <이름>")
+    G = gs[0]; g = G["group"]; gid = g["nccAdgroupId"]
+    have = {norm(r.get("keyword")) for r in G["restricted"]}
+    brand = re.compile(a.brand, re.I)
+    det, conv = rows(d, {gid})
+    days = sorted({r["day"] for r in det})
+    if not days:
+        sys.exit("⛔ 받아 둔 보고서가 없다")
+    live = lambda r: norm(r["kw"]) not in have and not brand.search(r["kw"])     # 앞으로도 광고가 뜰 일반 검색(제외한 말과 상호 검색은 뺀다)
+    ads = {}
+    for ad in G["ads"]:
+        ref, attr = ad.get("referenceData") or {}, ad.get("adAttr") or {}
+        ads[ad["nccAdId"]] = {"name": (ref.get("productTitle") or ad["nccAdId"]).replace("MD홍 ", ""), "price": int(float(ref.get("lowPrice") or 0)), "raw": ad,
+                              "bid": g.get("bidAmt") if attr.get("useGroupBidAmt") else attr.get("bidAmt"), "on": not ad.get("userLock")}
+    L = []
+
+    def say(s=""):
+        L.append(s); print(s)
+
+    last = {}
+    for h in hist:
+        if h.get("key"):
+            last[h["key"]] = max(last.get(h["key"], ""), h["day"])
+
+    def cool(key):
+        return bool(last.get(key)) and (ymd(today) - ymd(last[key])).days < a.cooldown
+
+    say(f"# 네이버 쇼핑검색 «{a.campaign}» 밤 점검 {time.strftime('%Y-%m-%d %H:%M')}{'' if a.fire else ' (미리보기 · 아무것도 안 바꿈)'}")
+    say(f"자료 {min(days)}~{max(days)} · 광고가 돈 날 {len(days)}일 · 제외 키워드 {len(have)}개 · 그룹 입찰 {g.get('bidAmt')} · PC 비중 {g.get('pcNetworkBidWeight')}% · 하루 예산 {C['camp'].get('dailyBudget'):,}")
+    # ── ② 결과 확인
+    say(); say("## 결과 확인 — 지난 14일(일반 = 제외한 말과 상호 검색을 뺀 것)")
+    byday, byday_live = fold(det, conv, lambda r: r["day"]), fold(det, conv, lambda r: r["day"], live)
+    for i in range(14, 0, -1):
+        dd = (ymd(today) - datetime.timedelta(days=i)).strftime("%Y%m%d")
+        say(f"- {dd[4:6]}-{dd[6:]} 전체 {line(byday[dd])} | 일반 {line(byday_live[dd])}" if dd in byday else f"- {dd[4:6]}-{dd[6:]} 광고가 안 돌았다(비용 0)")
+    alog = [json.loads(x) for x in open(d + "/apply_log.jsonl", encoding="utf-8") if x.strip()] if os.path.exists(d + "/apply_log.jsonl") else []
+    if alog or hist:
+        say(); say("## 지난 변경의 앞뒤")
+    n0 = len(L)
+    for h in hist:
+        if h.get("kind") == "media":
+            af = fold(det, conv, lambda r: 0, lambda r: r["media"] == h["media"] and r["day"] > h["day"])[0]
+            say(f"- {h['day'][4:6]}-{h['day'][6:]} 매체 {h['name']} 뺌 · 뺀 뒤 그 매체에 나간 돈 {round(af['cost']):,}원(0이어야 정상)")
+    for h in alog:
+        if not h.get("added"):
+            continue
+        day = h["at"][:10].replace("-", ""); ws = {norm(k) for k in h["added"]}
+        bf = fold(det, conv, lambda r: 0, lambda r: norm(r["kw"]) in ws and r["day"] < day)[0]
+        af = fold(det, conv, lambda r: 0, lambda r: norm(r["kw"]) in ws and r["day"] > day)[0]
+        n_af = len({r["day"] for r in det if r["day"] > day})
+        say(f"- {day[4:6]}-{day[6:]} 제외 키워드 {len(ws)}개 넣음 · 넣기 전 {line(bf)} · 넣은 뒤 {n_af}일 동안 그 말에 나간 돈 {round(af['cost']):,}원(0이어야 정상)")
+    for h in hist:
+        if h.get("kind") == "bid":
+            af = fold(det, conv, lambda r: 0, lambda r: live(r) and r["ad"] == h["ad"] and r["day"] > h["day"])[0]
+            say(f"- {h['day'][4:6]}-{h['day'][6:]} {h['name'][:24]} 입찰 {h['before']} → {h['after']} · 앞 {h['basis']} · 뒤 {line(af)}")
+        if h.get("kind") == "pc":
+            af = fold(det, conv, lambda r: 0, lambda r: live(r) and r["dev"] == "P" and r["day"] > h["day"])[0]
+            say(f"- {h['day'][4:6]}-{h['day'][6:]} PC 비중 {h['before']}% → {h['after']}% · 앞 {h['basis']} · 뒤 {line(af)}")
+    checks = L[n0:]
+    # ── ③-가 제외 키워드
+    say(); say(f"## 오늘 고칠 것 ① 제외 키워드(일치) — 그 말에 쓴 광고비가 상품값의 {int(a.price_ratio * 100)}%를 넘었는데 판 돈이 광고비보다 적은 말")
+    kw = fold(det, conv, lambda r: r["kw"], live)
+    pair = fold(det, conv, lambda r: (r["kw"], r["ad"]), live)
+    top = {}
+    for (k, ad), v in pair.items():
+        if v["cost"] > top.get(k, (None, -1))[1]:
+            top[k] = (ad, v["cost"])
+    new_ex, near = [], []
+    for k, v in sorted(kw.items(), key=lambda kv: -kv[1]["cost"]):
+        m = ads.get(top.get(k, (None, 0))[0], {"name": "?", "price": 0})
+        if v["clk"] < a.min_clicks or v["amt"] >= v["cost"] or not m["price"]:
+            continue
+        (new_ex if v["cost"] >= m["price"] * a.price_ratio else near).append((k, v, m))
+    for k, v, m in new_ex[:a.max_new]:
+        say(f"- 넣음: {k} · {line(v)} · 장바구니 {v['cart']} · 주로 뜬 상품 {m['name'][:22]}({m['price']:,}원)")
+    if not new_ex:
+        say("- 오늘은 없음")
+    say(f"- 지켜보는 말(아직 기준 아래 · 구매 0건) 위 8개: " + ", ".join(f"{k} {round(v['cost']):,}/{int(m['price'] * a.price_ratio):,}" for k, v, m in near[:8]))
+    # ── ③-나 상품 입찰가
+    say(); say(f"## 오늘 고칠 것 ② 상품 입찰가 — 일반 검색 기준 · 목표 {a.target_low}% 아래면 내리고, {a.target_high}% 위(구매 3건 이상, 평균 순위 3위 밖)면 15% 올림 · 한 번 고치면 {a.cooldown}일 지켜봄")
+    bids = []
+    for ad, m in sorted(ads.items(), key=lambda kv: -fold(det, conv, lambda r: 0, lambda r, ad=kv[0]: live(r) and r["ad"] == ad)[0]["cost"]):
+        if not m["on"]:
+            continue
+        key = "bid:" + ad; since = last.get(key, "")
+        v = fold(det, conv, lambda r: 0, lambda r: live(r) and r["ad"] == ad and r["day"] > since)[0]
+        if not v["clk"]:
+            continue
+        rk = v["rank"] / max(v["imp"], 1); new, why = None, ""
+        if cool(key):
+            why = f"{last[key][4:6]}-{last[key][6:]}에 고침 · {a.cooldown}일 지켜보는 중"
+        elif v["clk"] < a.min_bid_clicks:
+            why = f"클릭 {v['clk']}회 · 표본 모자람({a.min_bid_clicks}회부터 판단)"
+        elif not v["buy"]:
+            if v["cost"] >= m["price"] * a.price_ratio:
+                new, why = m["bid"] * 0.85, f"구매 0건인데 광고비가 상품값의 {int(a.price_ratio * 100)}%를 넘음 → 15% 내림"
+            else:
+                why = f"구매 0건 · 광고비가 아직 상품값의 {round(100 * v['cost'] / max(m['price'], 1))}%"
+        elif ror(v) < a.target_low:
+            new, why = max(m["bid"] * 0.5, m["bid"] * ror(v) / a.target_low), f"{ror(v)}% < 목표 {a.target_low}% → 그 비율만큼 내림(한 번에 절반까지)"
+        elif ror(v) >= a.target_high and v["buy"] >= 3 and rk > 3 and m["bid"] < a.ceil:
+            new, why = min(a.ceil, m["bid"] * 1.15), f"{ror(v)}% ≥ {a.target_high}% · 평균 {rk:.1f}위 → 15% 올림"
+        else:
+            why = "그대로"
+        if new is not None:
+            new = max(a.floor, int(round(new, -1)))
+            if new == m["bid"]:
+                new, why = None, why + " · 이미 바닥"
+        say(f"- {m['name'][:26]:<26} {m['price']:>9,}원 · {line(v)} · 평균 {rk:.1f}위 · 입찰 {m['bid']}" + (f" → **{new}**" if new else "") + f" · {why}")
+        if new:
+            bids.append((ad, m, new, line(v), why))
+    # ── ③-다 PC 비중
+    say(); say("## 오늘 고칠 것 ③ PC 비중")
+    since = last.get("pc", "")
+    dev = fold(det, conv, lambda r: r["dev"], lambda r: live(r) and r["day"] > since)
+    P, M = dev["P"], dev["M"]; pcw, pc_new = g.get("pcNetworkBidWeight") or 100, None
+    say(f"- PC {line(P)} | 모바일 {line(M)}")
+    if cool("pc"):
+        say(f"- {last['pc'][4:6]}-{last['pc'][6:]}에 고침 · {a.cooldown}일 지켜보는 중")
+    elif P["clk"] >= 200 and ror(M) and ror(P) < a.target_low and ror(P) < ror(M) * 0.6:
+        pc_new = max(a.pc_floor, int(round(max(pcw * 0.5, pcw * ror(P) / ror(M)), -1)))
+        pc_new = None if pc_new >= pcw else pc_new
+        say(f"- PC 가 모바일의 {round(100 * ror(P) / ror(M))}% 성적 → 비중 {pcw}% → **{pc_new or pcw}%**")
+    else:
+        say("- 그대로")
+    # ── ③-라 매체
+    say(); say(f"## 오늘 고칠 것 ④ 매체 — 네이버 밖 매체(다음, 빙, 네이트, 줌 등) 가운데 클릭 {a.media_clicks}회 이상인데 구매 0건인 곳을 뺀다")
+    nf = os.path.join(ROOT, "data", "naver_engine", "media_names.json")
+    mname = {k: v.get("name", "") for k, v in json.load(open(nf, encoding="utf-8")).items()} if os.path.exists(nf) else {}
+    MT = G.get("media_target") or {}
+    black = {str(x) for x in (((MT.get("target") or {}).get("black") or {}).get("media") or [])}
+    med = fold(det, conv, lambda r: r["media"], live)
+    cut_media = []
+    for k, v in sorted(med.items(), key=lambda kv: -kv[1]["cost"]):
+        nm = mname.get(k, "")
+        if not v["cost"]:
+            continue
+        out_naver = bool(nm) and not nm.startswith("네이버")
+        hit = out_naver and k not in black and v["clk"] >= a.media_clicks and not v["buy"] and bool(MT.get("targetId"))
+        say(f"- {(nm or '이름 모름 ' + k)[:26]:<26} {line(v)} · 장바구니 {v['cart']}" + (" → **뺌**" if hit else " · 이미 뺌" if k in black else ""))
+        if hit:
+            cut_media.append((k, nm, line(v)))
+    # ── 보기만
+    say(); say("## 보기만(도구가 안 고치는 것)")
+    say("- 시간대, 요일, 지역: 받아 둔 보고서에서 구매는 «산 시각»으로 잡히고 지역 칸이 없어 아직 판단하지 않는다")
+    say(f"- 그룹 설정: 확장 검색 {'켜짐' if g.get('useExpSearch') else '꺼짐'} · AI 광고 {'켜짐' if g.get('aiAdsOptIn') else '꺼짐'} · 캠페인 노출 방식 {C['camp'].get('deliveryMethod')}")
+    yd = (ymd(today) - datetime.timedelta(days=1)).strftime("%Y%m%d")
+    if yd not in byday:
+        say("- ⚠ 어제 광고비가 0이다(비즈머니, 예산, 꺼짐 가운데 하나 · 도구는 까닭을 모른다)")
+    # ── ④ 넣기
+    if a.fire:
+        say(); say("## 넣은 결과")
+        if new_ex:
+            a.add, a.drop, a.drop_brand = ",".join(k for k, _, _ in new_ex[:a.max_new]), None, False
+            apply(a)
+            L.append("- 제외 키워드 " + a.add)
+        for k, nm, basis in cut_media:
+            tg = json.loads(json.dumps(MT["target"]))
+            tg.setdefault("black", {}); tg["black"]["media"] = list(tg["black"].get("media") or []) + [int(k)]
+            st, r = call("/ncc/targets/" + MT["targetId"], method="PUT", body={"nccTargetId": MT["targetId"], "ownerId": gid, "targetTp": "MEDIA_TARGET", "target": tg})
+            st2, back = call("/ncc/targets", {"ownerId": gid})
+            now_b = [str(x) for t in (back if st2 == 200 and isinstance(back, list) else []) if t.get("targetTp") == "MEDIA_TARGET" for x in (((t.get("target") or {}).get("black") or {}).get("media") or [])]
+            ok = st == 200 and k in now_b
+            say(f"- {'✅' if ok else '⛔'} 매체 {nm} 뺌" + ("" if ok else f" · 응답 {st} {str(r)[:160]} · 되읽기 {now_b}"))
+            if ok:
+                MT["target"] = tg
+                hist.append({"kind": "media", "key": "media:" + k, "media": k, "name": nm, "day": today, "basis": basis, "why": f"네이버 밖 매체 · 클릭 {a.media_clicks}회 넘도록 구매 0건"})
+        for ad, m, new, basis, why in bids:
+            raw = m["raw"]
+            st, r = call("/ncc/ads/" + ad, {"fields": "adAttr"}, "PUT", {"nccAdId": ad, "type": raw.get("type"), "adAttr": dict(raw.get("adAttr") or {}, bidAmt=new, useGroupBidAmt=False)})
+            st2, b = call("/ncc/ads/" + ad)
+            got = ((b or {}).get("adAttr") or {}) if st2 == 200 and isinstance(b, dict) else {}
+            ok = st == 200 and got.get("bidAmt") == new and not got.get("useGroupBidAmt")
+            say(f"- {'✅' if ok else '⛔'} {m['name'][:26]} 입찰 {m['bid']} → {new}" + ("" if ok else f" · 응답 {st} {str(r)[:160]} · 되읽기 {got}"))
+            if ok:
+                hist.append({"kind": "bid", "key": "bid:" + ad, "ad": ad, "name": m["name"], "day": today, "before": m["bid"], "after": new, "basis": basis, "why": why})
+        if pc_new:
+            st, r = call("/ncc/adgroups/" + gid, {"fields": "networkBidWeight"}, "PUT", {"nccAdgroupId": gid, "pcNetworkBidWeight": pc_new, "mobileNetworkBidWeight": g.get("mobileNetworkBidWeight") or 100})
+            st2, b = call("/ncc/adgroups/" + gid)
+            ok = st == 200 and st2 == 200 and (b or {}).get("pcNetworkBidWeight") == pc_new
+            say(f"- {'✅' if ok else '⛔'} PC 비중 {pcw}% → {pc_new}%" + ("" if ok else f" · 응답 {st} {str(r)[:160]}"))
+            if ok:
+                hist.append({"kind": "pc", "key": "pc", "day": today, "before": pcw, "after": pc_new, "basis": line(P), "why": f"PC 가 모바일의 {round(100 * ror(P) / max(ror(M), 1))}% 성적"})
+        hist = [h for h in hist if not (h.get("kind") == "run" and h.get("day") == today)]
+        hist.append({"kind": "run", "day": today, "at": time.strftime("%H:%M"), "excluded": [k for k, _, _ in new_ex[:a.max_new]], "bids": len(bids), "pc": pc_new, "media": [k for k, _, _ in cut_media], "checks": checks})
+        open(logf, "w", encoding="utf-8").write("".join(json.dumps(h, ensure_ascii=False) + "\n" for h in hist))
+    os.makedirs(d + "/nightly", exist_ok=True)
+    rp = f"{d}/nightly/{today[:4]}-{today[4:6]}-{today[6:]}{'' if a.fire else '_미리보기'}.md"
+    open(rp, "w", encoding="utf-8").write("\n".join(L) + "\n")
+    print("📋", rp)
+    if a.fire:
+        journal(a)
+        jd = jdir(a.campaign)       # 일지와 성적표는 그 자리에서 커밋(이 폴더만 · 올리지는 않는다)
+        subprocess.run(["git", "-C", ROOT, "add", "--", jd], capture_output=True)
+        r = subprocess.run(["git", "-C", ROOT, "commit", "-q", "-m", f"네이버 광고 일지 {today[:4]}-{today[4:6]}-{today[6:]} {a.campaign}", "--", jd], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        print("git", "커밋함" if r.returncode == 0 else "커밋할 것 없음/실패 " + (r.stdout + r.stderr).strip()[:120])
+    else:
+        score(a.campaign, a.brand)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["pull", "plan", "apply"])
+    ap.add_argument("cmd", choices=["pull", "plan", "apply", "nightly", "journal"])
+    ap.add_argument("--why", help="apply: 까닭(일지에 적힌다)")
+    ap.add_argument("--media-clicks", type=int, default=50, help="nightly: 네이버 밖 매체를 빼는 최소 클릭(구매 0건일 때)")
+    ap.add_argument("--no-pull", action="store_true", help="nightly: 새로 받지 않고 받아 둔 자료로")
+    ap.add_argument("--force", action="store_true", help="nightly: 오늘 이미 돌았어도 다시")
+    ap.add_argument("--target-low", type=int, default=300, help="nightly: 이 아래면 입찰을 내린다(광고비 대비 구매 매출 %%)")
+    ap.add_argument("--target-high", type=int, default=600, help="nightly: 이 위면 입찰을 올린다")
+    ap.add_argument("--cooldown", type=int, default=7, help="nightly: 한 번 고친 뒤 지켜보는 날 수")
+    ap.add_argument("--price-ratio", type=float, default=0.5, help="nightly: 광고비가 상품값의 이 비율을 넘도록 안 팔리면 손댄다")
+    ap.add_argument("--max-new", type=int, default=10, help="nightly: 하룻밤에 넣는 제외 키워드 수")
+    ap.add_argument("--ceil", type=int, default=1500, help="nightly: 입찰가 천장(원)")
+    ap.add_argument("--pc-floor", type=int, default=30, help="nightly: PC 비중 바닥(%%)")
     ap.add_argument("--group", help="apply: 광고그룹 이름(그룹이 하나면 생략)")
     ap.add_argument("--add", help="apply: 제외 키워드로 넣을 말(쉼표)")
     ap.add_argument("--drop", help="apply: 제외 키워드에서 뺄 말(쉼표)")
@@ -270,12 +640,12 @@ def main():
     ap.add_argument("--target", type=int, default=500, help="목표 광고비 대비 구매 매출(%%)")
     ap.add_argument("--min-clicks", type=int, default=5, help="제외 후보로 올리는 최소 클릭")
     ap.add_argument("--min-bid-clicks", type=int, default=100, help="입찰가를 따지는 최소 클릭")
-    ap.add_argument("--floor", type=int, default=100, help="입찰가 바닥(원)")
+    ap.add_argument("--floor", type=int, default=70, help="입찰가 바닥(원)")
     ap.add_argument("--zero-cut", type=float, default=0.5, help="구매 0건 상품에 주는 입찰가 비율")
     ap.add_argument("--brand", default=BRAND, help="상호 낱말(정규식) — 후보에 «상호» 표시")
     ap.add_argument("--show", type=int, default=40)
     a = ap.parse_args()
-    {"pull": pull, "plan": plan, "apply": apply}[a.cmd](a)
+    {"pull": pull, "plan": plan, "apply": apply, "nightly": nightly, "journal": journal}[a.cmd](a)
 
 
 if __name__ == "__main__":
