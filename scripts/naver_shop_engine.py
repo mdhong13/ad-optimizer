@@ -67,8 +67,13 @@ def pull(a):
     for g in gs:
         gid = g["nccAdgroupId"]
         st, ads = call("/ncc/ads", {"nccAdgroupId": gid})
-        st2, rk = call(f"/ncc/adgroups/{gid}/restricted-keywords", {"type": "KEYWORD_PLUS_RESTRICT"})
-        groups.append({"group": g, "ads": ads if st == 200 else [], "restricted": rk if st2 == 200 and isinstance(rk, list) else []})
+        # 쇼핑검색의 제외 키워드는 그룹의 타겟(RESTRICT_KEYWORD_TARGET)에 들어 있다. /restricted-keywords 는 다른 자리라 늘 0 이 나온다(11-24 실측).
+        st2, tg = call("/ncc/targets", {"ownerId": gid})
+        rk = []
+        for x in (tg if st2 == 200 and isinstance(tg, list) else []):
+            if x.get("targetTp") == "RESTRICT_KEYWORD_TARGET" and isinstance(x.get("target"), list):
+                rk = [{"keyword": k.get("keyword"), "type": k.get("type"), "targetId": x.get("nccTargetId")} for k in x["target"]]
+        groups.append({"group": g, "ads": ads if st == 200 else [], "restricted": rk})
         print(f"  그룹 «{g.get('name')}» 상품 {len(groups[-1]['ads'])} · 제외 키워드 {len(groups[-1]['restricted'])} · 기본 입찰 {g.get('bidAmt')}")
     json.dump({"at": time.strftime("%Y-%m-%d %H:%M"), "camp": camp, "groups": groups}, open(d + "/campaign.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     today, jobs = datetime.date.today(), []
