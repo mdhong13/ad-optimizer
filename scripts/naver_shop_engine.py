@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
-"""naver_shop_engine.py — 네이버 쇼핑검색 광고 세팅 엔진(읽기 → 처방표). 광고 설정은 바꾸지 않는다.
+"""naver_shop_engine.py — 네이버 쇼핑검색 광고 세팅 엔진(읽기 → 처방표 → 제외 키워드 넣기). pull, plan 은 광고 설정을 바꾸지 않는다.
 
     python -X utf8 scripts/naver_shop_engine.py pull --campaign "AP 벌크그룹" [--days 30]   # 네이버에서 읽어 data/naver_engine/<캠페인>/ 에 둔다
     python -X utf8 scripts/naver_shop_engine.py plan --campaign "AP 벌크그룹" [--target 500] # 받아 둔 자료로 처방표(plan.json)를 만든다 · 네트워크 없음
 
 pull = 캠페인, 광고그룹, 상품(소재), 제외 키워드 + 날짜별 검색어 보고서(노출, 클릭, 비용 / 전환). 이미 받은 날은 건너뛴다.
 plan = ① 제외 키워드 후보(클릭은 있는데 구매가 없거나 판 돈이 광고비보다 적은 검색어 · 비용 큰 순) ② 상품별 입찰가 후보(목표 광고비 대비 매출에 맞춘 값).
-       세기만 한다. 넣을지는 plan.json 의 "do" 를 true 로 바꾼 줄만(노대표 승인 뒤) — 넣는 손(apply)은 아직 없다.
+       세기만 한다. 넣을지는 노대표가 정한다.
+apply = 제외 키워드 고치기(그룹 타겟 RESTRICT_KEYWORD_TARGET 을 PUT /ncc/targets/{id} 로 통째 갈아 끼운다). 기본은 미리보기, --fire 가 있어야 넣는다.
+    python -X utf8 scripts/naver_shop_engine.py apply --campaign "AP 벌크그룹" --drop-brand --add "파워뱅크,전기히터" [--fire]
 전환은 «구매»만 센다(네이버 /stats 의 ccnt, convAmt 는 장바구니 담기까지 합친 값이라 쓰지 않는다 · 11-24 실측).
 열쇠 = D:/0_Dotcell/.env.global 의 NAVER_SEARCHAD_ACCESS_LICENSE / SECRET_KEY / CUSTOMER_ID. 값은 찍지 않는다.
 """
@@ -197,9 +199,72 @@ def plan(a):
     print(f"📋 {d}/plan.json")
 
 
+def norm(k):
+    return str(k or "").replace(" ", "").upper()
+
+
+def apply(a):
+    """제외 키워드 고치기. 기본은 미리보기(네이버에 아무것도 안 보냄). --fire 를 붙여야 넣는다(노대표 승인 뒤).
+    넣을 말 = --add 쉼표 목록 + plan.json 의 exclude 가운데 "do": true 인 줄. 뺄 말 = --drop 쉼표 목록 + (--drop-brand 면) 상호 낱말."""
+    d = home(a.campaign)
+    st, cs = call("/ncc/campaigns")
+    camp = [c for c in (cs if st == 200 else []) if c.get("name") == a.campaign]
+    if not camp:
+        sys.exit(f"⛔ 캠페인을 못 찾음 {st}")
+    st, gs = call("/ncc/adgroups", {"nccCampaignId": camp[0]["nccCampaignId"]})
+    gs = [g for g in gs if not a.group or g.get("name") == a.group]
+    if len(gs) != 1:
+        sys.exit("⛔ 광고그룹이 하나로 안 좁혀짐 → --group <이름>. 있는 것: " + ", ".join(g.get("name", "") for g in gs))
+    gid = gs[0]["nccAdgroupId"]
+    st, tg = call("/ncc/targets", {"ownerId": gid})
+    tgt = [x for x in (tg if st == 200 else []) if x.get("targetTp") == "RESTRICT_KEYWORD_TARGET"]
+    if not tgt:
+        sys.exit(f"⛔ 제외 키워드 타겟이 없음 {st}")
+    tgt = tgt[0]
+    now = tgt.get("target") if isinstance(tgt.get("target"), list) else []
+    add = [k.strip() for k in (a.add or "").split(",") if k.strip()]
+    if os.path.exists(d + "/plan.json"):
+        add += [r["keyword"] for r in json.load(open(d + "/plan.json", encoding="utf-8")).get("exclude", []) if r.get("do")]
+    drop = {norm(k) for k in (a.drop or "").split(",") if k.strip()}
+    brand = re.compile(a.brand, re.I)
+    out, gone = [], []
+    for k in now:
+        if norm(k.get("keyword")) in drop or (a.drop_brand and brand.search(str(k.get("keyword")))):
+            gone.append(k.get("keyword"))
+        else:
+            out.append(k)
+    have, new = {norm(k.get("keyword")) for k in out}, []
+    for k in add:
+        if norm(k) not in have:
+            have.add(norm(k)); new.append(k); out.append({"keyword": k.replace(" ", ""), "type": 1, "date": int(time.time())})   # type 1 = 일치(1월에 넣은 49개와 같은 꼴)
+    print(f"«{a.campaign}» / «{gs[0].get('name')}» 제외 키워드 지금 {len(now)}개 → 고친 뒤 {len(out)}개")
+    print(f"── 빼는 말 {len(gone)}개(이 검색에 다시 광고가 뜬다): " + ", ".join(gone))
+    print(f"── 넣는 말 {len(new)}개(일치 · 이 말 그대로 검색할 때만 광고가 안 뜬다): " + ", ".join(new))
+    if not gone and not new:
+        print("바꿀 것이 없다"); return
+    if not a.fire:
+        print("미리보기만 했다. 네이버에는 아무것도 보내지 않았다. 넣으려면 같은 명령에 --fire"); return
+    open(d + "/apply_log.jsonl", "a", encoding="utf-8").write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "target": tgt["nccTargetId"], "before": now, "dropped": gone, "added": new}, ensure_ascii=False) + "\n")
+    uri = "/ncc/targets/" + tgt["nccTargetId"]
+    st, r = call(uri, method="PUT", body={"nccTargetId": tgt["nccTargetId"], "ownerId": gid, "targetTp": "RESTRICT_KEYWORD_TARGET", "target": out})
+    if st != 200:
+        sys.exit(f"⛔ 넣기 실패 {st} {str(r)[:300]} · 광고 설정은 그대로다")
+    time.sleep(2)
+    st, tg = call("/ncc/targets", {"ownerId": gid})
+    back = [x for x in tg if x.get("targetTp") == "RESTRICT_KEYWORD_TARGET"][0].get("target") or []
+    got = {norm(k.get("keyword")) for k in back}
+    miss = [k for k in new if norm(k) not in got]; still = [k for k in gone if norm(k) in got]
+    print(("✅" if not miss and not still and len(back) == len(out) else "⛔") + f" 되읽기 {len(back)}개 · 안 들어간 말 {miss} · 안 빠진 말 {still} · 되돌릴 자료 = {d}/apply_log.jsonl")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["pull", "plan"])
+    ap.add_argument("cmd", choices=["pull", "plan", "apply"])
+    ap.add_argument("--group", help="apply: 광고그룹 이름(그룹이 하나면 생략)")
+    ap.add_argument("--add", help="apply: 제외 키워드로 넣을 말(쉼표)")
+    ap.add_argument("--drop", help="apply: 제외 키워드에서 뺄 말(쉼표)")
+    ap.add_argument("--drop-brand", action="store_true", help="apply: 상호 낱말(--brand)이 든 제외 키워드를 뺀다")
+    ap.add_argument("--fire", action="store_true", help="apply: 실제로 넣는다(없으면 미리보기)")
     ap.add_argument("--campaign", required=True)
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--target", type=int, default=500, help="목표 광고비 대비 구매 매출(%%)")
@@ -210,7 +275,7 @@ def main():
     ap.add_argument("--brand", default=BRAND, help="상호 낱말(정규식) — 후보에 «상호» 표시")
     ap.add_argument("--show", type=int, default=40)
     a = ap.parse_args()
-    (pull if a.cmd == "pull" else plan)(a)
+    {"pull": pull, "plan": plan, "apply": apply}[a.cmd](a)
 
 
 if __name__ == "__main__":
