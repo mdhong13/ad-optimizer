@@ -386,6 +386,8 @@ def journal(a, day=None):
             ch.append(f"PC 비중 {h['before']}% → {h['after']}% · 까닭: {h.get('why', '')} · 그때 PC 성적: {' '.join(h['basis'].split())}")
         elif h["kind"] == "media":
             ch.append(f"매체 뺌: {h['name']} · 까닭: {h.get('why', '')} · 그때 성적: {' '.join(h['basis'].split())}")
+        elif h["kind"] == "budget":
+            ch.append(f"{h.get('at', '')} 캠페인 하루 예산 {h['before']:,} → {h['after']:,} · 까닭: {h.get('why', '')}")
         elif h["kind"] == "run":
             checks = h.get("checks") or checks
     L.append(f"- 바꾼 것 {len(ch)}가지" if ch else "- 바꾼 것 없음(기준에 걸린 것이 없다)")
@@ -616,9 +618,35 @@ def nightly(a):
         score(a.campaign, a.brand)
 
 
+def budget(a):
+    """캠페인 하루 예산 바꾸기(노대표 11-25 «15만원으로 낮추자») — 미리보기 기본, --fire 로 넣고 되읽어 일지에 적는다."""
+    st, cs = call("/ncc/campaigns")
+    camp = next((c for c in (cs if st == 200 else []) if c.get("name") == a.campaign), None)
+    if not camp:
+        raise SystemExit(f"⛔ 캠페인 없음: {a.campaign} ({st})")
+    before, new = camp.get("dailyBudget"), a.amount
+    print(f"캠페인 {a.campaign} 하루 예산 {before:,} → {new:,} (예산 사용 {camp.get('useDailyBudget')} · 노출 {camp.get('deliveryMethod')})")
+    if not a.fire:
+        print("미리보기 — 넣으려면 --fire"); return
+    cid = camp["nccCampaignId"]
+    st, r = call("/ncc/campaigns/" + cid, {"fields": "budget"}, "PUT",
+                 {"nccCampaignId": cid, "customerId": camp.get("customerId"), "dailyBudget": new, "useDailyBudget": True})
+    st2, b = call("/ncc/campaigns/" + cid)
+    got = (b or {}).get("dailyBudget") if st2 == 200 and isinstance(b, dict) else None
+    ok = st == 200 and got == new
+    print(f"{'✅' if ok else '⛔'} 되읽기 하루 예산 {got}" + ("" if ok else f" · 응답 {st} {str(r)[:200]}"))
+    if not ok:
+        raise SystemExit(1)
+    logf = home(a.campaign) + "/nightly_log.jsonl"
+    open(logf, "a", encoding="utf-8").write(json.dumps({"kind": "budget", "key": "budget", "day": time.strftime("%Y%m%d"), "at": time.strftime("%H:%M"),
+                                                         "before": before, "after": new, "why": a.why or ""}, ensure_ascii=False) + "\n")
+    journal(a)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["pull", "plan", "apply", "nightly", "journal"])
+    ap.add_argument("cmd", choices=["pull", "plan", "apply", "nightly", "journal", "budget"])
+    ap.add_argument("--amount", type=int, help="budget: 새 하루 예산(원)")
     ap.add_argument("--why", help="apply: 까닭(일지에 적힌다)")
     ap.add_argument("--media-clicks", type=int, default=50, help="nightly: 네이버 밖 매체를 빼는 최소 클릭(구매 0건일 때)")
     ap.add_argument("--no-pull", action="store_true", help="nightly: 새로 받지 않고 받아 둔 자료로")
@@ -645,7 +673,7 @@ def main():
     ap.add_argument("--brand", default=BRAND, help="상호 낱말(정규식) — 후보에 «상호» 표시")
     ap.add_argument("--show", type=int, default=40)
     a = ap.parse_args()
-    {"pull": pull, "plan": plan, "apply": apply, "nightly": nightly, "journal": journal}[a.cmd](a)
+    {"pull": pull, "plan": plan, "apply": apply, "nightly": nightly, "journal": journal, "budget": budget}[a.cmd](a)
 
 
 if __name__ == "__main__":
