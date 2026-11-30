@@ -697,8 +697,29 @@ def brief(a):
     L += ["· " + w for w in warn]
     L.append("읽기만 합니다. 광고 설정은 밤 엔진 규칙과 노대표 승인으로만 바뀝니다.")
     txt = "\n".join(L)
+    # 상품마다 한 장(헤르메스 ad_product 가 «○○ 광고 어때?»에 그대로 보낸다 · 노대표 11-30 «추천대로» = 2단계 물으면 답하기)
+    br = re.compile(a.brand, re.I)
+    win = lambda n0, n1: {(ymd(y["day"]) - datetime.timedelta(days=i)).strftime("%Y%m%d") for i in range(n0, n1)}
+    w7, w7p, w30 = win(0, 7), win(7, 14), win(0, 30)
+    st = lambda v: f"클릭 {v['clk']} · 광고비 {won(v['cost'])} · 구매 {v['buy']}건 {won(v['amt'])} = {ror(v)}%"
+    prods = []
+    for G in C["groups"]:
+        for ad in G["ads"]:
+            aid, ref, attr = ad["nccAdId"], ad.get("referenceData") or {}, ad.get("adAttr") or {}
+            gen = lambda ds, aid=aid: fold(det, conv, lambda r: 0, lambda r: r["ad"] == aid and r["day"] in ds and not br.search(r["kw"]))[0]
+            a7, p7 = gen(w7), gen(w7p)
+            t30 = fold(det, conv, lambda r: 0, lambda r, aid=aid: r["ad"] == aid and r["day"] in w30)[0]
+            if not (a7["clk"] or p7["clk"] or t30["clk"] or t30["buy"]):
+                continue
+            name = (ref.get("productTitle") or aid).replace("MD홍 ", "")
+            bid = G["group"].get("bidAmt") if attr.get("useGroupBidAmt") else attr.get("bidAmt")
+            h = lastbid.get(aid)
+            t = [f"📦 {name} · {won(int(float(ref.get('lowPrice') or 0)))} · 입찰 {bid}" + (f" ({md(h['day'])} {h['before']} → {h['after']})" if h else "") + (" · 광고 꺼짐" if ad.get("userLock") else ""),
+                 f"· 일반 검색 최근 7일: {st(a7)}", f"· 그 전 7일: {st(p7)}", f"· 30일 전체(상호 검색 포함): {st(t30)}",
+                 f"({md(y['day'])}까지 자료 · 구매만 셈 · 읽기만)"]
+            prods.append({"name": name, "text": "\n".join(t)})
     import datetime as _dt
-    json.dump({"made": _dt.datetime.now().astimezone().isoformat(timespec="seconds"), "campaign": a.campaign, "through": y["day"], "text": txt},
+    json.dump({"made": _dt.datetime.now().astimezone().isoformat(timespec="seconds"), "campaign": a.campaign, "through": y["day"], "text": txt, "products": prods},
               open(jd + "/아침보고.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(txt)
     return txt
