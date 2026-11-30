@@ -610,12 +610,98 @@ def nightly(a):
     print("📋", rp)
     if a.fire:
         journal(a)
+        try:
+            brief(a)            # 헤르메스 아침 보고 글(실패해도 밤 점검은 끝난 것 · 미니PC 쪽이 «글이 안 왔다»고 알린다)
+        except Exception as ex:  # noqa: BLE001
+            print("⚠ 아침 보고 글 못 씀:", type(ex).__name__, str(ex)[:200])
         jd = jdir(a.campaign)       # 일지와 성적표는 그 자리에서 커밋(이 폴더만 · 올리지는 않는다)
         subprocess.run(["git", "-C", ROOT, "add", "--", jd], capture_output=True)
         r = subprocess.run(["git", "-C", ROOT, "commit", "-q", "-m", f"네이버 광고 일지 {today[:4]}-{today[4:6]}-{today[6:]} {a.campaign}", "--", jd], capture_output=True, text=True, encoding="utf-8", errors="replace")
         print("git", "커밋함" if r.returncode == 0 else "커밋할 것 없음/실패 " + (r.stdout + r.stderr).strip()[:120])
     else:
         score(a.campaign, a.brand)
+
+
+def brief(a):
+    """헤르메스 아침 보고 글(텔레그램 한 통 · 숫자는 전부 여기서 센다 · 모델 안 씀 · 노대표 11-30 «읽고 알려주는 직원으로 시작해서, 하나씩 시켜봅시다»).
+    밤 점검 끝에 저절로 부른다(손으로 = brief) → docs/naver_ads/<캠페인>/아침보고.json → naver_nightly.py 가 미니PC 로 보냄 → 헤르메스 ad_brief.py 가 08:05 에 보낸다.
+    일반 = 상호 낱말이 없는 검색(상호 검색은 광고 없이도 팔린다 · 노대표 11-24). 구매만 센다(장바구니 담기 뺌)."""
+    d, jd = home(a.campaign), jdir(a.campaign)
+    sc = score(a.campaign, a.brand)
+    if not sc:
+        return
+    base, out = sc
+    today = time.strftime("%Y%m%d")
+    got = {os.path.basename(f)[-12:-4] for f in glob.glob(d + "/reports/SHOPPINGKEYWORD_DETAIL_*.tsv")}   # 받아 둔 날(비용 0 인 날도 빈 파일로 있다)
+    done = [r for r in out if r["day"] < today and r["day"] <= max(got)]
+    y = done[-1]
+    md = lambda s: f"{s[4:6]}-{s[6:]}"
+    won = lambda v: f"{round(v):,}원"
+    sm = lambda rs, c, b, m: {"cost": sum(r[c] for r in rs), "buy": sum(r[b] for r in rs), "amt": sum(r[m] for r in rs)}
+    L = [f"📊 네이버 광고 아침 보고 · {a.campaign} · {md(y['day'])}까지 자료"]
+    bc, bb, ba = y["cost"] - y["gen_cost"], y["buy"] - y["gen_buy"], y["amt"] - y["gen_amt"]
+    L.append(f"· {md(y['day'])} 하루 광고비 {won(y['cost'])} → 구매 {y['buy']}건 {won(y['amt'])}")
+    L.append(f"   상호 검색 {won(bc)} → {bb}건 {won(ba)} · 일반 검색 {won(y['gen_cost'])} → {y['gen_buy']}건 {won(y['gen_amt'])}")
+    g7, g7p = sm(done[-7:], "gen_cost", "gen_buy", "gen_amt"), sm(done[-14:-7], "gen_cost", "gen_buy", "gen_amt")
+    L.append(f"· 일반 검색 최근 7일 {won(g7['cost'])} → {g7['buy']}건 {won(g7['amt'])} = {ror(g7)}% (그 전 7일 {ror(g7p)}%)")
+    L.append(f"· 14일 성적 전체 {y['ror14']}% · 일반 {y['gen_ror14']}% (목표선 {y['goal14']}% · {y['gen_goal14']}%)")
+    hist = [json.loads(x) for x in open(d + "/nightly_log.jsonl", encoding="utf-8") if x.strip()] if os.path.exists(d + "/nightly_log.jsonl") else []
+    alog = [json.loads(x) for x in open(d + "/apply_log.jsonl", encoding="utf-8") if x.strip()] if os.path.exists(d + "/apply_log.jsonl") else []
+    ch = []
+    for h in hist:
+        if h.get("day") != today:
+            continue
+        if h["kind"] == "bid":
+            ch.append(f"입찰가 {h['name'][:24]} {h['before']} → {h['after']} ({h.get('why', '')})")
+        elif h["kind"] == "pc":
+            ch.append(f"PC 비중 {h['before']}% → {h['after']}% ({h.get('why', '')})")
+        elif h["kind"] == "media":
+            ch.append(f"매체 뺌 {h['name']} ({h.get('why', '')})")
+        elif h["kind"] == "budget":
+            ch.append(f"하루 예산 {h['before']:,} → {h['after']:,}원")
+    for h in alog:
+        if h["at"][:10].replace("-", "") == today and h.get("added"):
+            ch.append(f"제외 키워드 {len(h['added'])}개 넣음: {', '.join(h['added'])}")
+    L.append("🔧 어젯밤 바꾼 것" if ch else "🔧 어젯밤 바꾼 것 없음")
+    L += ["· " + c for c in ch]
+    warn = []
+    if not y["cost"]:
+        warn.append(f"{md(y['day'])} 광고비 0원(비즈머니, 예산, 꺼짐 가운데 하나)")
+    run = [r for r in done if r["gen_cost"]]
+    k = 0
+    while k < len(run) and not run[-1 - k]["gen_buy"]:
+        k += 1
+    if k >= 2:
+        warn.append(f"일반 검색 구매 없는 날 {k}일째(광고가 돈 날만 셈)")
+    C = json.load(open(d + "/campaign.json", encoding="utf-8"))
+    det, conv = rows(d, {g["group"]["nccAdgroupId"] for g in C["groups"]})
+    on = {r["day"] for r in det if r["cost"]}
+    lastbid = {}
+    for h in hist:
+        if h.get("kind") == "bid":
+            lastbid[h["ad"]] = h
+    cut = []
+    for ad, h in lastbid.items():
+        bdays = sorted(x for x in on if (ymd(h["day"]) - ymd(x)).days in range(1, 15))
+        adays = sorted(x for x in on if x > h["day"])
+        if len(adays) < 3 or not bdays:
+            continue
+        clk = lambda ds: sum(r["clk"] for r in det if r["ad"] == ad and r["day"] in ds)
+        bnow, anow = clk(set(bdays)) / len(bdays), clk(set(adays)) / len(adays)
+        buys = sum(r["n"] for r in conv if r["ad"] == ad and r["buy"] and r["day"] < h["day"])
+        if buys and anow < bnow * 0.3:
+            cut.append(f"   - {h['name'][:22]}: 하루 클릭 {bnow:.0f} → {anow:.0f}회 ({md(h['day'])} 입찰 {h['before']} → {h['after']} · 내리기 전 구매 {buys}건)")
+    if cut:
+        warn.append("입찰을 내린 뒤 클릭이 거의 끊긴 상품(엔진은 클릭 100회가 안 차면 다시 따지지 않는다)\n" + "\n".join(cut))
+    L.append("⚠ 살필 것" if warn else "⚠ 살필 것 없음")
+    L += ["· " + w for w in warn]
+    L.append("읽기만 합니다. 광고 설정은 밤 엔진 규칙과 노대표 승인으로만 바뀝니다.")
+    txt = "\n".join(L)
+    import datetime as _dt
+    json.dump({"made": _dt.datetime.now().astimezone().isoformat(timespec="seconds"), "campaign": a.campaign, "through": y["day"], "text": txt},
+              open(jd + "/아침보고.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    print(txt)
+    return txt
 
 
 def budget(a):
@@ -645,7 +731,7 @@ def budget(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["pull", "plan", "apply", "nightly", "journal", "budget"])
+    ap.add_argument("cmd", choices=["pull", "plan", "apply", "nightly", "journal", "budget", "brief"])
     ap.add_argument("--amount", type=int, help="budget: 새 하루 예산(원)")
     ap.add_argument("--why", help="apply: 까닭(일지에 적힌다)")
     ap.add_argument("--media-clicks", type=int, default=50, help="nightly: 네이버 밖 매체를 빼는 최소 클릭(구매 0건일 때)")
@@ -673,7 +759,7 @@ def main():
     ap.add_argument("--brand", default=BRAND, help="상호 낱말(정규식) — 후보에 «상호» 표시")
     ap.add_argument("--show", type=int, default=40)
     a = ap.parse_args()
-    {"pull": pull, "plan": plan, "apply": apply, "nightly": nightly, "journal": journal, "budget": budget}[a.cmd](a)
+    {"pull": pull, "plan": plan, "apply": apply, "nightly": nightly, "journal": journal, "budget": budget, "brief": brief}[a.cmd](a)
 
 
 if __name__ == "__main__":
