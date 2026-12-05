@@ -750,10 +750,46 @@ def budget(a):
     journal(a)
 
 
+def bid(a):
+    """상품 하나 입찰가 손으로 바꾸기(노대표 12-05 «파티션히터 … 입찰가를 510에서 700으로») — 미리보기 기본, --fire 로 넣고 되읽어 일지에 적는다.
+    밤 엔진은 이 기록을 보고 --cooldown 날 동안 그 상품을 다시 따지지 않는다."""
+    st, cs = call("/ncc/campaigns")
+    camp = next((c for c in (cs if st == 200 else []) if c.get("name") == a.campaign), None)
+    if not camp:
+        raise SystemExit(f"⛔ 캠페인 없음: {a.campaign} ({st})")
+    hits = []
+    for g in call("/ncc/adgroups", {"nccCampaignId": camp["nccCampaignId"]})[1] or []:
+        for ad in call("/ncc/ads", {"nccAdgroupId": g["nccAdgroupId"]})[1] or []:
+            name = ((ad.get("referenceData") or {}).get("productTitle") or "")
+            if a.name in name:
+                attr = ad.get("adAttr") or {}
+                hits.append((ad, name, g.get("bidAmt") if attr.get("useGroupBidAmt") else attr.get("bidAmt")))
+    if len(hits) != 1:
+        raise SystemExit(f"⛔ «{a.name}» 상품이 {len(hits)}개: " + " / ".join(n[:30] for _, n, _ in hits))
+    ad, name, before = hits[0]
+    new = a.amount
+    print(f"{name[:40]} 입찰 {before} → {new}")
+    if not a.fire:
+        print("미리보기 — 넣으려면 --fire"); return
+    aid = ad["nccAdId"]
+    st, r = call("/ncc/ads/" + aid, {"fields": "adAttr"}, "PUT", {"nccAdId": aid, "type": ad.get("type"), "adAttr": dict(ad.get("adAttr") or {}, bidAmt=new, useGroupBidAmt=False)})
+    st2, b = call("/ncc/ads/" + aid)
+    got = ((b or {}).get("adAttr") or {}) if st2 == 200 and isinstance(b, dict) else {}
+    ok = st == 200 and got.get("bidAmt") == new and not got.get("useGroupBidAmt")
+    print(f"{'✅' if ok else '⛔'} 되읽기 입찰 {got.get('bidAmt')}" + ("" if ok else f" · 응답 {st} {str(r)[:200]}"))
+    if not ok:
+        raise SystemExit(1)
+    logf = home(a.campaign) + "/nightly_log.jsonl"
+    open(logf, "a", encoding="utf-8").write(json.dumps({"kind": "bid", "key": "bid:" + aid, "ad": aid, "name": name, "day": time.strftime("%Y%m%d"), "at": time.strftime("%H:%M"),
+                                                         "before": before, "after": new, "basis": "손으로", "why": a.why or ""}, ensure_ascii=False) + "\n")
+    journal(a)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["pull", "plan", "apply", "nightly", "journal", "budget", "brief"])
-    ap.add_argument("--amount", type=int, help="budget: 새 하루 예산(원)")
+    ap.add_argument("cmd", choices=["pull", "plan", "apply", "nightly", "journal", "budget", "brief", "bid"])
+    ap.add_argument("--amount", type=int, help="budget: 새 하루 예산(원) · bid: 새 입찰가(원)")
+    ap.add_argument("--name", help="bid: 상품 이름에 든 말(하나만 걸려야 한다)")
     ap.add_argument("--why", help="apply: 까닭(일지에 적힌다)")
     ap.add_argument("--media-clicks", type=int, default=50, help="nightly: 네이버 밖 매체를 빼는 최소 클릭(구매 0건일 때)")
     ap.add_argument("--no-pull", action="store_true", help="nightly: 새로 받지 않고 받아 둔 자료로")
@@ -780,7 +816,7 @@ def main():
     ap.add_argument("--brand", default=BRAND, help="상호 낱말(정규식) — 후보에 «상호» 표시")
     ap.add_argument("--show", type=int, default=40)
     a = ap.parse_args()
-    {"pull": pull, "plan": plan, "apply": apply, "nightly": nightly, "journal": journal, "budget": budget, "brief": brief}[a.cmd](a)
+    {"pull": pull, "plan": plan, "apply": apply, "nightly": nightly, "journal": journal, "budget": budget, "brief": brief, "bid": bid}[a.cmd](a)
 
 
 if __name__ == "__main__":
